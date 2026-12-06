@@ -125,6 +125,12 @@ ensure_runtime_ports_ready() {
     return 0
   fi
 
+  # 无法确认内核已停止（如 systemctl --user 连不上总线，状态未知）时同样不改写：
+  # 占着端口的很可能就是本内核，改写只会把 .env 和运行配置改乱
+  if [ "$(systemd_service_state)" != "stopped" ]; then
+    return 0
+  fi
+
   # 当前没有 runtime/config.yaml 时，不在这里修；后面 generate_config 会生成
   [ -s "$RUNTIME_DIR/config.yaml" ] || return 0
 
@@ -1298,17 +1304,78 @@ box_title_line() {
   box_center_line "$1"
 }
 
+# 不依赖 systemctl，按 PID 文件判断内核进程是否存活
+kernel_process_is_alive() {
+  local pid_file="${RUNTIME_DIR}/mihomo.pid"
+  local pid exe kernel_exe
+
+  [ -s "$pid_file" ] || return 1
+
+  pid="$(head -n 1 "$pid_file" 2>/dev/null | tr -dc '0-9' || true)"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+
+  # PID 可能已被其他进程复用，校验可执行文件确实是内核
+  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  kernel_exe="$(readlink -f "$(runtime_kernel_bin)" 2>/dev/null || true)"
+  [ -n "$exe" ] && [ "$exe" = "$kernel_exe" ]
+}
+
+# systemd 后端的服务状态：running / stopped / unknown
+# 查询成功时 systemctl 会打印状态词；什么都没打印说明查询本身失败
+# （如登录异常导致 systemctl --user 连不上总线），此时是 unknown，不能当作“未运行”
+systemd_service_state() {
+  local state
+
+  case "$(runtime_backend)" in
+    systemd)
+      state="$(systemctl is-active "$(service_unit_name)" 2>/dev/null || true)"
+      ;;
+    systemd-user)
+      state="$(systemctl --user is-active "$(service_unit_name)" 2>/dev/null || true)"
+      ;;
+    *)
+      echo stopped
+      return 0
+      ;;
+  esac
+
+  state="${state%%$'\n'*}"
+  case "$state" in
+    active)
+      echo running
+      ;;
+    reloading|inactive|failed|activating|deactivating|maintenance|refreshing)
+      echo stopped
+      ;;
+    *)
+      echo unknown
+      ;;
+  esac
+}
+
 status_is_running() {
   local backend pid
 
   backend="$(runtime_backend)"
 
   case "$backend" in
-    systemd)
-      systemctl is-active --quiet "$(service_unit_name)"
-      ;;
-    systemd-user)
-      systemctl --user is-active --quiet "$(service_unit_name)"
+    systemd|systemd-user)
+      case "$(systemd_service_state)" in
+        running)
+          return 0
+          ;;
+        unknown)
+          # 状态未知时退回到进程探测，避免把“查不到状态”误判成“未运行”
+          if kernel_process_is_alive; then
+            return 0
+          fi
+          return 1
+          ;;
+        *)
+          return 1
+          ;;
+      esac
       ;;
     script)
       if [ -f "$RUNTIME_DIR/mihomo.pid" ]; then
@@ -3913,12 +3980,22 @@ doctor_service() {
       else
         doctor_ok "systemd 服务模板：当前版本"
       fi
-      if systemctl is-active --quiet "$(service_unit_name)"; then
-        doctor_ok "systemd 服务运行中"
-        systemctl show "$(service_unit_name)" --property MainPID --value 2>/dev/null | awk '{print "    进程号：" $1}'
-      else
-        doctor_warn "systemd 服务未运行"
-      fi
+      case "$(systemd_service_state)" in
+        running)
+          doctor_ok "systemd 服务运行中"
+          systemctl show "$(service_unit_name)" --property MainPID --value 2>/dev/null | awk '{print "    进程号：" $1}'
+          ;;
+        unknown)
+          if kernel_process_is_alive; then
+            doctor_warn "无法查询 systemd 服务状态（systemctl 不可用或连接失败），但内核进程仍在运行"
+          else
+            doctor_warn "无法查询 systemd 服务状态（systemctl 不可用或连接失败）"
+          fi
+          ;;
+        *)
+          doctor_warn "systemd 服务未运行"
+          ;;
+      esac
       ;;
     systemd-user)
       stale_warning="$(systemd_unit_stale_runtime_template_warning systemd-user 2>/dev/null || true)"
@@ -3927,12 +4004,22 @@ doctor_service() {
       else
         doctor_ok "用户级 systemd 服务模板：当前版本"
       fi
-      if systemctl --user is-active --quiet "$(service_unit_name)"; then
-        doctor_ok "用户级 systemd 服务运行中"
-        systemctl --user show "$(service_unit_name)" --property MainPID --value 2>/dev/null | awk '{print "    进程号：" $1}'
-      else
-        doctor_warn "用户级 systemd 服务未运行"
-      fi
+      case "$(systemd_service_state)" in
+        running)
+          doctor_ok "用户级 systemd 服务运行中"
+          systemctl --user show "$(service_unit_name)" --property MainPID --value 2>/dev/null | awk '{print "    进程号：" $1}'
+          ;;
+        unknown)
+          if kernel_process_is_alive; then
+            doctor_warn "无法查询用户级 systemd 服务状态（systemctl --user 不可用或连接失败），但内核进程仍在运行"
+          else
+            doctor_warn "无法查询用户级 systemd 服务状态（systemctl --user 不可用或连接失败）"
+          fi
+          ;;
+        *)
+          doctor_warn "用户级 systemd 服务未运行"
+          ;;
+      esac
       ;;
     script)
       if [ -f "$RUNTIME_DIR/mihomo.pid" ]; then
